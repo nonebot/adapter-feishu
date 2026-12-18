@@ -7,7 +7,9 @@ toc_max_heading_level: 2
 
 ## 最近更新
 
-- No changes
+### 💫 杂项
+
+- :bug: match mention keys and nicknames literally and longest first [@StarHeartHunt](https://github.com/StarHeartHunt) ([#186](https://github.com/nonebot/adapter-feishu/pull/186))
 
 ## v3.1.0
 
