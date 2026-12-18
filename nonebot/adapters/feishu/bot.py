@@ -25,7 +25,7 @@ from .models import BotInfo, ReplyResponse
 from .utils import APIContext, f2b, log
 
 if TYPE_CHECKING:
-    from larkify import AppAuthStrategy, Feishu
+    from larkify import AppAuthStrategy, Feishu, IsvAppAuthStrategy
     from larkify.rest import RestNamespace
 
     from .adapter import Adapter
@@ -193,15 +193,17 @@ class Bot(BaseBot):
         *,
         bot_config: BotConfig,
         bot_info: BotInfo,
+        tenant_key: str | None = None,
     ):
         super().__init__(adapter, self_id)
         self.bot_config: BotConfig = bot_config
         self.bot_info: BotInfo = bot_info
+        self.tenant_key: str | None = tenant_key
 
     @cached_property
-    def feishu(self) -> "Feishu[AppAuthStrategy]":
+    def feishu(self) -> "Feishu[AppAuthStrategy | IsvAppAuthStrategy]":
         """当前 Bot 的 larkify 客户端。"""
-        return cast("Adapter", self.adapter).create_client(self.bot_config)
+        return cast("Adapter", self.adapter).create_client(self.bot_config, tenant_key=self.tenant_key)
 
     @property
     def rest(self) -> "RestNamespace":

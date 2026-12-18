@@ -4,9 +4,12 @@ from contextlib import contextmanager
 import inspect
 from typing import Any, cast
 from typing_extensions import override
+from weakref import WeakValueDictionary
 
 import httpx2
-from larkify import UNSET, AppAuthStrategy, Feishu
+from larkify import UNSET, AppAuthStrategy, Feishu, IsvAppAuthStrategy
+from larkify.auth.app import IsvAppAuth
+from larkify.cache import BaseCacheStrategy, MemCacheStrategy
 from larkify.exception import (
     AuthCredentialError,
     FeishuException,
@@ -61,10 +64,15 @@ class Dispatcher(EventDispatcher):
             verification_token=bot_config.verification_token,
         )
         self.adapter = adapter
+        self.bot_config = bot_config
         self.app_id = bot_config.app_id
 
     @override
     async def adispatch(self, data: Mapping[str, Any]) -> None:
+        if self.bot_config.is_isv:
+            await self._adispatch_isv(data)
+            return
+
         if not data.get("header"):
             raise WebhookError("Missing `header` in delivery, only accept event V2")
 
@@ -74,6 +82,64 @@ class Dispatcher(EventDispatcher):
         # 飞书要求及时确认，事件在单独的任务中处理
         if event := self.adapter.json_to_event(dict(data)):
             self.adapter.create_task(cast("Bot", bot).handle_event(event))
+
+    async def _adispatch_isv(self, data: Mapping[str, Any]) -> None:
+        header = data.get("header")
+        event_body = data.get("event")
+
+        if isinstance(header, Mapping) and header:
+            if header.get("event_type") == "app_ticket":
+                await self._handle_app_ticket(event_body)
+                return
+
+            tenant_key = header.get("tenant_key")
+            if not isinstance(tenant_key, str) or not tenant_key:
+                raise WebhookError("Missing `header.tenant_key` in store app delivery")
+
+            # 飞书要求及时确认，租户初始化与事件处理在单独的任务中进行
+            if event := self.adapter.json_to_event(dict(data)):
+                bot_id = self.adapter.get_bot_id(self.app_id, tenant_key)
+                if (bot := self.adapter.bots.get(bot_id)) is not None:
+                    self.adapter.create_task(cast("Bot", bot).handle_event(event))
+                else:
+                    self.adapter.create_task(self.adapter._dispatch_tenant_event(self.bot_config, tenant_key, event))
+            return
+
+        if isinstance(event_body, Mapping):
+            event_type = event_body.get("type")
+            if event_type == "app_ticket":
+                await self._handle_app_ticket(event_body)
+                return
+
+            if event_type in ("app_open", "app_status_change", "app_uninstalled"):
+                self._handle_isv_lifecycle(event_type, event_body)
+                return
+
+        raise WebhookError("Missing `header` in delivery, only accept event V2")
+
+    async def _handle_app_ticket(self, event_body: Any) -> None:
+        app_ticket = event_body.get("app_ticket") if isinstance(event_body, Mapping) else None
+        if not isinstance(app_ticket, str) or not app_ticket:
+            raise WebhookError("Missing `event.app_ticket` in app_ticket delivery")
+
+        await self.adapter.save_app_ticket(self.bot_config, app_ticket)
+        log("DEBUG", f"Saved app_ticket for store app <y>{escape_tag(self.app_id)}</y>")
+
+    def _handle_isv_lifecycle(self, event_type: str, event_body: Mapping[str, Any]) -> None:
+        tenant_key = event_body.get("tenant_key")
+        if not isinstance(tenant_key, str) or not tenant_key:
+            raise WebhookError(f"Missing `event.tenant_key` in {event_type} delivery")
+
+        if event_type == "app_open":
+            self.adapter.create_task(self.adapter._connect_tenant_in_background(self.bot_config, tenant_key))
+        elif event_type == "app_uninstalled":
+            self.adapter.create_task(self.adapter.disconnect_tenant(self.app_id, tenant_key))
+        elif event_type == "app_status_change":
+            status = event_body.get("status")
+            if status == "start_by_tenant":
+                self.adapter.create_task(self.adapter._connect_tenant_in_background(self.bot_config, tenant_key))
+            elif status in ("stop_by_tenant", "stop_by_platform"):
+                self.adapter.create_task(self.adapter.disconnect_tenant(self.app_id, tenant_key))
 
 
 class Adapter(BaseAdapter):
@@ -88,12 +154,20 @@ class Adapter(BaseAdapter):
         event_models["." + model.__event__] = model
 
     @override
-    def __init__(self, driver: Driver, **kwargs: Any):
+    def __init__(
+        self,
+        driver: Driver,
+        *,
+        cache_strategy: BaseCacheStrategy | None = None,
+        **kwargs: Any,
+    ):
         super().__init__(driver, **kwargs)
         """飞书适配器配置"""
         self.feishu_config: Config = get_plugin_config(Config)
         self.bot_apps: dict[str, BotConfig] = {}
         self.dispatchers: dict[str, Dispatcher] = {}
+        self.cache_strategy: BaseCacheStrategy = cache_strategy or MemCacheStrategy()
+        self._tenant_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self.tasks: set["asyncio.Task"] = set()
         self.setup()
 
@@ -103,9 +177,149 @@ class Adapter(BaseAdapter):
         """适配器名称: `Feishu`"""
         return "Feishu"
 
+    @staticmethod
+    def get_bot_id(app_id: str, tenant_key: str | None = None) -> str:
+        """获取 Bot 的 `self_id`。自建应用为 `app_id`，商店应用按租户区分，为 `{app_id}:{tenant_key}`。"""
+        return f"{app_id}:{tenant_key}" if tenant_key else app_id
+
+    def _get_isv_bot_config(self, bot_config: BotConfig | str) -> BotConfig:
+        if isinstance(bot_config, str):
+            config = self.bot_apps.get(bot_config)
+            if config is None:
+                raise ValueError(f"Bot config for {bot_config!r} not found")
+        else:
+            config = bot_config
+
+        if not config.is_isv:
+            raise ValueError(f"Bot {config.app_id!r} is not configured as a store app (`is_isv=True`)")
+        return config
+
+    def _get_tenant_lock(self, bot_id: str) -> asyncio.Lock:
+        lock = self._tenant_locks.get(bot_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._tenant_locks[bot_id] = lock
+        return lock
+
+    async def save_app_ticket(self, bot_config: BotConfig | str, app_ticket: str) -> None:
+        """保存商店应用的 `app_ticket` 到缓存。"""
+        if not app_ticket:
+            raise ValueError("`app_ticket` must not be empty")
+        config = self._get_isv_bot_config(bot_config)
+        client = self.create_client(config)
+        assert isinstance(client.auth, IsvAppAuthStrategy)
+        await client.auth.async_save_app_ticket(client, app_ticket)
+
+    async def get_app_ticket(self, app_id: BotConfig | str) -> str | None:
+        """从缓存读取商店应用的 `app_ticket`。"""
+        resolved_app_id = app_id.app_id if isinstance(app_id, BotConfig) else app_id
+        cache = await self.cache_strategy.get_async_cache_storage()
+        return await cache.aget(IsvAppAuth.TICKET_KEY.format(app_id=resolved_app_id))
+
+    async def resend_app_ticket(self, bot_config: BotConfig | str) -> None:
+        """主动触发飞书重新推送商店应用的 `app_ticket`。"""
+        config = self._get_isv_bot_config(bot_config)
+        with translate_errors():
+            await self.create_client(config).rest.auth.v3.auth.async_app_ticket_resend(
+                app_id=config.app_id,
+                app_secret=config.app_secret,
+            )
+
+    async def connect_tenant(self, bot_config: BotConfig | str, tenant_key: str) -> Bot:
+        """连接并返回商店应用在指定租户下的 Bot 实例，已连接时直接复用。"""
+        config = self._get_isv_bot_config(bot_config)
+        if not tenant_key:
+            raise ValueError("`tenant_key` must not be empty")
+
+        bot_id = self.get_bot_id(config.app_id, tenant_key)
+        if (existing := self.bots.get(bot_id)) is not None:
+            return cast("Bot", existing)
+
+        async with self._get_tenant_lock(bot_id):
+            if (existing := self.bots.get(bot_id)) is not None:
+                return cast("Bot", existing)
+
+            result = await self.get_bot_info(config, tenant_key=tenant_key)
+            bot = Bot(
+                self,
+                bot_id,
+                bot_config=config,
+                bot_info=result.bot,
+                tenant_key=tenant_key,
+            )
+            self.bot_connect(bot)
+            log("INFO", f"<y>Bot {escape_tag(bot_id)}</y> connected")
+            return bot
+
+    async def disconnect_tenant(self, app_id: BotConfig | str, tenant_key: str) -> None:
+        """断开商店应用在指定租户下的 Bot 实例并清理该租户的 token 缓存。"""
+        if not tenant_key:
+            raise ValueError("`tenant_key` must not be empty")
+        resolved_app_id = app_id.app_id if isinstance(app_id, BotConfig) else app_id
+        bot_id = self.get_bot_id(resolved_app_id, tenant_key)
+        async with self._get_tenant_lock(bot_id):
+            if (bot := self.bots.get(bot_id)) is not None:
+                self.bot_disconnect(bot)
+                log("INFO", f"<y>Bot {escape_tag(bot_id)}</y> disconnected")
+            cache = await self.cache_strategy.get_async_cache_storage()
+            await cache.adelete(IsvAppAuth.TENANT_KEY.format(app_id=resolved_app_id, tenant_key=tenant_key))
+
+    async def _try_connect_tenant(self, bot_config: BotConfig, tenant_key: str) -> Bot | None:
+        try:
+            return await self.connect_tenant(bot_config, tenant_key)
+        except FeishuAdapterException as e:
+            log(
+                "ERROR",
+                "<r><bg #f8bbd0>Failed to get bot info.</bg #f8bbd0></r> "
+                f"Skipped Bot {escape_tag(self.get_bot_id(bot_config.app_id, tenant_key))} registration",
+                e,
+            )
+            return None
+
+    async def _connect_tenant_in_background(self, bot_config: BotConfig, tenant_key: str) -> None:
+        await self._try_connect_tenant(bot_config, tenant_key)
+
+    async def _dispatch_tenant_event(self, bot_config: BotConfig, tenant_key: str, event: Event) -> None:
+        if (bot := await self._try_connect_tenant(bot_config, tenant_key)) is not None:
+            await bot.handle_event(event)
+
+    async def _ensure_app_ticket(self, bot_config: BotConfig) -> None:
+        if await self.get_app_ticket(bot_config.app_id):
+            return
+        try:
+            await self.resend_app_ticket(bot_config)
+        except FeishuAdapterException as e:
+            log(
+                "WARNING",
+                f"Failed to request app_ticket resend for store app <y>{escape_tag(bot_config.app_id)}</y>",
+                e,
+            )
+
+    async def _startup_isv(self, bot_config: BotConfig) -> None:
+        if bot_config.app_id in self.dispatchers:
+            return
+
+        self.dispatchers[bot_config.app_id] = Dispatcher(self, bot_config)
+        setup = HTTPServerSetup(
+            URL(f"/feishu/{bot_config.app_id}"),
+            "POST",
+            self.get_name(),
+            self._handle_http,
+        )
+        self.setup_http_server(setup)
+        self.create_task(self._ensure_app_ticket(bot_config))
+        log(
+            "INFO",
+            f"Store app <y>{escape_tag(bot_config.app_id)}</y> webhook registered",
+        )
+
     async def startup(self):
         for bot_config in self.feishu_config.feishu_bots:
             self.bot_apps[bot_config.app_id] = bot_config
+            if bot_config.is_isv:
+                await self._startup_isv(bot_config)
+                continue
+
             try:
                 result = await self.get_bot_info(bot_config)
             except FeishuAdapterException as e:
@@ -164,7 +378,7 @@ class Adapter(BaseAdapter):
         self.tasks.add(task)
 
     async def _stop(self) -> None:
-        """取消所有 WS 任务并等待结束（shutdown 时调用）。"""
+        """取消所有后台任务并等待结束（shutdown 时调用）。"""
         for task in self.tasks:
             if not task.done():
                 task.cancel()
@@ -203,22 +417,40 @@ class Adapter(BaseAdapter):
         else:
             return URL(str(self.feishu_config.feishu_api_base))
 
-    def create_client(self, bot_config: BotConfig) -> Feishu[AppAuthStrategy]:
+    def create_client(
+        self,
+        bot_config: BotConfig,
+        *,
+        tenant_key: str | None = None,
+    ) -> Feishu[AppAuthStrategy | IsvAppAuthStrategy]:
         api_timeout = self.config.api_timeout
+        auth: AppAuthStrategy | IsvAppAuthStrategy
+        if bot_config.is_isv:
+            auth = IsvAppAuthStrategy(bot_config.app_id, bot_config.app_secret, tenant_key=tenant_key)
+        else:
+            auth = AppAuthStrategy(bot_config.app_id, bot_config.app_secret, tenant_token_api="legacy")
+
         return Feishu(
-            AppAuthStrategy(bot_config.app_id, bot_config.app_secret, tenant_token_api="legacy"),
+            auth,
             base_url=str(self.get_api_base(bot_config)),
             timeout=httpx2.Timeout(None) if api_timeout is None else api_timeout,
+            cache_strategy=self.cache_strategy,
             # 默认地址都是 https，http 只可能来自部署者的显式配置
             insecure_allow_http=True,
         )
 
-    async def get_bot_info(self, bot_config: BotConfig) -> BotInfoResponse:
+    async def get_bot_info(
+        self,
+        bot_config: BotConfig,
+        *,
+        tenant_key: str | None = None,
+    ) -> BotInfoResponse:
         with translate_errors():
             # 该接口不在 larkify 的生成范围内，字段也不在 `data` 下
-            response = await self.create_client(bot_config).arequest(
+            response = await self.create_client(bot_config, tenant_key=tenant_key).arequest(
                 "GET",
                 "/open-apis/bot/v3/info",
+                token_types=("tenant",),
                 response_model=BotInfoResponse,
                 data_key=None,
             )
