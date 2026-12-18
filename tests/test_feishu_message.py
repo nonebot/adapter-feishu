@@ -494,6 +494,25 @@ def test_deserialize_post_keeps_at_without_mention():
     assert _flat(msg) == [("at", {"user_id": "@_user_2"})]
 
 
+def test_deserialize_text_resolves_mention_key_sharing_prefix():
+    # `@_user_1` 是 `@_user_10` 的前缀，不能把 `@_user_10` 拆成 `@_user_1` 加文本 `0`
+    mentions = [
+        Mention(
+            key=f"@_user_{i}",
+            id=UserId(open_id=f"ou_{i}", user_id=f"u_{i}", union_id=f"on_{i}"),
+            name=f"user{i}",
+            tenant_key="tk",
+        )
+        for i in range(1, 11)
+    ]
+    text = "".join(f"@_user_{i} " for i in range(1, 11)) + "hello"
+
+    msg = Message.deserialize(json.dumps({"text": text}), mentions, "text")
+
+    assert [seg.data["user_id"] for seg in msg if seg.type == "at"] == [f"ou_{i}" for i in range(1, 11)]
+    assert msg.extract_plain_text() == " " * 10 + "hello"
+
+
 def test_deserialize_empty_post():
     assert Message.deserialize(json.dumps({"title": "", "content": []}), None, "post") == Message()
 

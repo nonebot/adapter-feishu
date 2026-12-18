@@ -1,3 +1,4 @@
+import copy
 import json
 from pathlib import Path
 from typing import Any
@@ -93,6 +94,47 @@ async def test_check_nickname(app: App, server_url: str):
     event = Adapter.json_to_event(event_data)
     _check_nickname(bot, event)
     assert not event.to_me
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("nicknames", "text", "to_me", "rest"),
+    [
+        pytest.param({"C++"}, "C++ 你好", True, "你好", id="metachar called"),
+        pytest.param({"C++"}, "CCC 你好", False, "CCC 你好", id="metachar not called"),
+        pytest.param({"bot("}, "bot( 你好", True, "你好", id="unbalanced paren called"),
+        pytest.param({"bot("}, "你好", False, "你好", id="unbalanced paren not called"),
+        pytest.param({"bot", "bot2"}, "bot2 你好", True, "你好", id="nickname sharing prefix"),
+    ],
+)
+async def test_check_nickname_matches_literally(
+    server_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    nicknames: set[str],
+    text: str,
+    to_me: bool,
+    rest: str,
+):
+    event_data = copy.deepcopy(test_events[0])
+    event_data.pop("_model", None)
+    event_data["event"]["message"]["content"] = json.dumps({"text": text})
+    event = Adapter.json_to_event(event_data)
+    assert isinstance(event, GroupMessageEvent)
+
+    adapter = nonebot.get_adapter(Adapter)
+    adapter.feishu_config.feishu_api_base = str(server_url)  # type: ignore
+    bot = Bot(
+        adapter,
+        bot_id,
+        bot_config=type_validate_python(BotConfig, test_bot),
+        bot_info=type_validate_python(BotInfo, bots_info["bot"]),
+    )
+    monkeypatch.setattr(bot.config, "nickname", nicknames)
+
+    _check_nickname(bot, event)
+
+    assert event.to_me is to_me
+    assert event.get_message().extract_plain_text() == rest
 
 
 @pytest.mark.anyio

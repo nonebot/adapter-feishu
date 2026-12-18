@@ -825,7 +825,8 @@ class Message(BaseMessage[MessageSegment]):
             text_begin = 0
 
             if at_key_to_id:
-                keys_pattern = "|".join(re.escape(k) for k in at_key_to_id)
+                # longer keys first, so `_user_1` won't match the start of `_user_10`
+                keys_pattern = "|".join(re.escape(k) for k in sorted(at_key_to_id, key=len, reverse=True))
                 for embed in re.finditer(
                     rf"@(?P<key>{keys_pattern})",
                     text,
