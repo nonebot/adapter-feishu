@@ -89,9 +89,55 @@ def handle_get_tenant_access_token(request: Request):
     )
 
 
-def handle_get_bot_info():
+def handle_get_isv_app_access_token(request: Request):
+    body = json.loads(request.data)
+    if body.get("app_id") == "app_id_invalid" or body.get("app_ticket") == "ticket_invalid":
+        return json_response({"code": 10003, "msg": "invalid param"}, status=400)
+
+    return json_response(
+        {
+            "code": 0,
+            "msg": "ok",
+            "app_access_token": f"app_access_token:{body['app_ticket']}",
+            "expire": 7200,
+        }
+    )
+
+
+def handle_get_isv_tenant_access_token(request: Request):
+    body = json.loads(request.data)
+    app_token = body.get("app_access_token", "")
+    tenant_key = body.get("tenant_key", "")
+    if not app_token.startswith("app_access_token:") or tenant_key == "tenant_invalid":
+        return json_response({"code": 10003, "msg": "invalid param"}, status=400)
+
+    return json_response(
+        {
+            "code": 0,
+            "msg": "ok",
+            "tenant_access_token": f"tenant_access_token:{tenant_key}",
+            "expire": 7200,
+        }
+    )
+
+
+def handle_resend_app_ticket(request: Request):
+    body = json.loads(request.data)
+    if body.get("app_id") == "app_id_invalid":
+        return json_response({"code": 10003, "msg": "invalid param"}, status=400)
+
+    return json_response({"code": 0, "msg": "ok"})
+
+
+def handle_get_bot_info(request: Request):
     with open(Path(__file__).parent.joinpath("data", "bots_info.json")) as f:
         bots_info = json.load(f)
+
+    auth = request.headers.get("Authorization", "")
+    prefix = "Bearer tenant_access_token:"
+    if auth.startswith(prefix):
+        tenant_key = auth.removeprefix(prefix)
+        bots_info["bot"]["open_id"] = f"open_id_{tenant_key}"
 
     return Response(
         json.dumps(bots_info),
@@ -119,11 +165,20 @@ ROUTES = {
 
 @Request.application
 def request_handler(request: Request) -> Response:
-    if request.url.endswith("/auth/v3/tenant_access_token/internal"):
+    if request.path == "/open-apis/auth/v3/tenant_access_token/internal":
         return handle_get_tenant_access_token(request)
 
-    elif request.url.endswith("bot/v3/info"):
-        return handle_get_bot_info()
+    elif request.path == "/open-apis/auth/v3/tenant_access_token":
+        return handle_get_isv_tenant_access_token(request)
+
+    elif request.path == "/open-apis/auth/v3/app_access_token":
+        return handle_get_isv_app_access_token(request)
+
+    elif request.path == "/open-apis/auth/v3/app_ticket/resend":
+        return handle_resend_app_ticket(request)
+
+    elif request.path == "/open-apis/bot/v3/info":
+        return handle_get_bot_info(request)
 
     elif handler := ROUTES.get(request.path):
         return handler()

@@ -121,6 +121,39 @@ FEISHU_BOTS='
 ]
 ```
 
+## 商店应用（ISV / 多租户）
+
+如需对接飞书应用商店应用，在对应的 Bot 配置中将 `is_isv` 设为 `true`（商店应用仅支持 `protocol` 为 `http` 的 Webhook 模式，不支持 WebSocket 长连接）：
+
+```bash
+FEISHU_BOTS='
+[
+  {
+    "app_id": "<your isv app_id>",
+    "app_secret": "<your isv app_secret>",
+    "verification_token": "<your app_verification_token>",
+    "encrypt_key": "<your encrypt_key>",
+    "is_isv": true
+  }
+]
+'
+```
+
+在飞书开发者后台配置事件上报地址 `http://$HOST:$PORT/feishu/$app_id`，并订阅 `app_ticket` 事件（以及可选的 `app_open`、`app_status_change`、`app_uninstalled` 生命周期事件）：
+
+- 启动时适配器会自动注册 Webhook 路由，并在缓存中暂无 `app_ticket` 时主动触发一次 `app_ticket` 重推；收到飞书推送的 `app_ticket` 后会自动缓存。
+- 每个租户会作为独立的 `Bot` 实例连接，`bot.self_id` 为 `{app_id}:{tenant_key}`（可通过 `Adapter.get_bot_id(app_id, tenant_key)` 构造），`bot.tenant_key` 为对应租户的 `tenant_key`，API 调用会自动使用该租户的 `tenant_access_token`。
+- 收到租户的事件、首次启用（`app_open`）或启用（`app_status_change` 的 `start_by_tenant`）时会自动连接对应租户的 `Bot`；收到卸载（`app_uninstalled`）或停用（`stop_by_tenant` / `stop_by_platform`）时会自动断开并清理该租户的 token 缓存。
+- 若需在收到事件前主动向某租户发送消息，可调用 `await adapter.connect_tenant(app_id, tenant_key)` 获取并连接该租户的 `Bot`。
+- 多进程部署或希望跨重启保留 `app_ticket` 与 token 缓存时，可在注册适配器时传入自定义缓存策略（如 `larkify.cache.AsyncRedisCacheStrategy`）：
+
+```python
+from larkify.cache import AsyncRedisCacheStrategy
+from nonebot.adapters.feishu import Adapter as FeishuAdapter
+
+driver.register_adapter(FeishuAdapter, cache_strategy=AsyncRedisCacheStrategy(redis))
+```
+
 ## 开启应用权限
 
 应用拥有所需权限后，才能调用飞书接口获取相关信息。如果需要用到所有飞书平台的 API，请开启所有应用权限。
