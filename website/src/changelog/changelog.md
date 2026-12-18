@@ -7,7 +7,9 @@ toc_max_heading_level: 2
 
 ## 最近更新
 
-- No changes
+### 🚀 新功能
+
+- :sparkles: add store app (ISV) multi-tenant support [@StarHeartHunt](https://github.com/StarHeartHunt) ([#187](https://github.com/nonebot/adapter-feishu/pull/187))
 
 ## v3.1.1
 
