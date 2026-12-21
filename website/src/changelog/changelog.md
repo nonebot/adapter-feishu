@@ -7,7 +7,9 @@ toc_max_heading_level: 2
 
 ## 最近更新
 
-- No changes
+### 💫 杂项
+
+- :construction_worker: migrate release-drafter config to v8 [@StarHeartHunt](https://github.com/StarHeartHunt) ([#189](https://github.com/nonebot/adapter-feishu/pull/189))
 
 ## v3.2.0
 
