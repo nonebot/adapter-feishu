@@ -2,47 +2,57 @@ template: $CHANGES
 category-template: "### $TITLE"
 name-template: "Release v$RESOLVED_VERSION 🌈"
 tag-template: "v$RESOLVED_VERSION"
-change-template: "- $TITLE [@$AUTHOR](https://github.com/$AUTHOR) ([#$NUMBER]($URL))"
+change-template: "- $CHANGE_TITLE [@$CHANGE_AUTHOR](https://github.com/$CHANGE_AUTHOR) ([$CHANGE_REFERENCE]($CHANGE_URL))"
 change-title-escapes: '\<&'
 replacers:
-  # $AUTHOR is already a markdown link for bots, so change-template nests links
+  # $CHANGE_AUTHOR is already a markdown link for bots, so change-template nests links
   # and breaks the MDX build of the changelog
   - search: '/\[@\[([^[\]]+\[bot\])\]\(([^)]+)\)\]\(https:\/\/github\.com\/\[[^[\]]+\[bot\]\]\([^)]+\)\)/g'
     replace: "[@$1]($2)"
-exclude-labels:
-  - "dependencies"
-  - "skip-changelog"
 categories:
+  - type: "pre-exclude"
+    when:
+      labels:
+        - "dependencies"
+        - "skip-changelog"
   - title: "💥 破坏性变更"
-    labels:
-      - "Breaking"
+    when:
+      label: "Breaking"
   - title: "🚀 新功能"
-    labels:
-      - "feature"
-      - "enhancement"
+    when:
+      labels:
+        - "feature"
+        - "enhancement"
   - title: "🐛 Bug 修复"
-    labels:
-      - "fix"
-      - "bugfix"
-      - "bug"
+    when:
+      labels:
+        - "fix"
+        - "bugfix"
+        - "bug"
   - title: "📝 文档"
-    labels:
-      - "documentation"
+    when:
+      label: "documentation"
   - title: "💫 杂项"
   - title: "🍻 插件发布"
-    label: "Plugin"
+    when:
+      label: "Plugin"
   - title: "🍻 机器人发布"
-    label: "Bot"
+    when:
+      label: "Bot"
   - title: "🍻 适配器发布"
-    label: "Adapter"
-version-resolver:
-  major:
-    labels:
-      - "major"
-  minor:
-    labels:
-      - "minor"
-  patch:
-    labels:
-      - "patch"
-  default: patch
+    when:
+      label: "Adapter"
+  - type: "version-resolver"
+    semver-increment: "major"
+    when:
+      label: "major"
+  - type: "version-resolver"
+    semver-increment: "minor"
+    when:
+      label: "minor"
+  - type: "version-resolver"
+    semver-increment: "patch"
+    when:
+      label: "patch"
+  - type: "version-resolver"
+    semver-increment: "patch"
